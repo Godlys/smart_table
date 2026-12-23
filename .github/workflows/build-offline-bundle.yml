@@ -305,6 +305,16 @@ jobs:
               out_lines.append("eventlet>=0.39.1")
               print("Added missing runtime package: eventlet>=0.39.1")
 
+          # Pin greenlet to a release that still ships manylinux2014_x86_64 (glibc 2.17) wheels.
+          # Newer greenlet sdist (e.g. 3.5.x) has no manylinux2014 wheel and fails to build on
+          # python-build-standalone because _sysconfigdata references clang++.
+          if not any(
+              re.split(r"[<>=!~;\[]", l, maxsplit=1)[0].strip().lower() == "greenlet"
+              for l in out_lines
+          ):
+              out_lines.append("greenlet==3.1.1")
+              print("Pinned manylinux2014-compatible wheel: greenlet==3.1.1")
+
           dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
           print(f"Wrote {len(out_lines)} requirement(s) to {dst}")
           PY
@@ -358,7 +368,10 @@ jobs:
                       ;;
                     *)
                       echo "SOURCE_BUILD: ${base}" >> /work/meta/source_built_wheels.txt
-                      "${PY_BIN}" -m pip wheel --no-deps --no-build-isolation \
+                      # python-build-standalone records clang/clang++ in _sysconfigdata,
+                      # while manylinux2014_x86_64 ships gcc/g++ (devtoolset).
+                      CC=gcc CXX=g++ LDSHARED="gcc -shared" \
+                        "${PY_BIN}" -m pip wheel --no-deps \
                         -w /work/base-env/wheels "$f"
                       ;;
                   esac
