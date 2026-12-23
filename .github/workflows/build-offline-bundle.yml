@@ -1,0 +1,474 @@
+name: Build Offline Bundle (CentOS 7.6 x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      python_version:
+        description: "Target Python version (smart_table Dockerfile uses 3.11)"
+        required: false
+        type: string
+        default: "3.11"
+      node_version:
+        description: "Target Node.js version (smart_table Dockerfile uses 22)"
+        required: false
+        type: string
+        default: "22"
+      include_base_env:
+        description: "Build base-env.tar.gz (portable Python + wheels + optional PG RPMs)"
+        required: false
+        type: boolean
+        default: true
+      include_pg_rpms:
+        description: "Download PostgreSQL 14.9 EL7 RPMs (only used when include_base_env=true)"
+        required: false
+        type: boolean
+        default: true
+      python_standalone_url:
+        description: >
+          Direct URL to astral-sh/python-build-standalone x86_64-unknown-linux-gnu
+          install_only.tar.gz (MUST support glibc 2.17 / CentOS 7; verify release notes before use).
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-bundle-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-app:
+    name: Build smarttable-app.tar.gz
+    runs-on: ubuntu-latest
+    env:
+      NODE_VERSION: ${{ inputs.node_version }}
+      PYTHON_VERSION: ${{ inputs.python_version }}
+      FRONTEND_DIR: smart-table
+      BACKEND_DIR: smarttable-backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build Vue 3 frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${FRONTEND_DIR}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          APP_VERSION="unknown"
+          if [[ -f ../version.json ]]; then
+            APP_VERSION="$(python3 -c "import json; print(json.load(open('../version.json', encoding='utf-8')).get('version', 'unknown'))")"
+          fi
+          export HUSKY=0
+          export CI=true
+          export APP_VERSION
+          export BUILD_TIME
+
+          if [[ -f pnpm-lock.yaml ]]; then
+            echo "Detected pnpm-lock.yaml -> building with pnpm"
+            corepack enable
+            corepack prepare pnpm@latest --activate
+            pnpm install --frozen-lockfile
+            pnpm exec vite build
+          elif [[ -f package-lock.json ]]; then
+            echo "Detected package-lock.json -> building with npm ci"
+            npm ci
+            npm run build
+          else
+            echo "No lockfile detected -> building with npm install"
+            npm install
+            npm run build
+          fi
+
+          test -d dist
+          echo "Frontend build complete: $(du -sh dist | awk '{print $1}')"
+
+      - name: Assemble app bundle, normalize CRLF, generate metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          APP_ROOT="${STAGE}/smarttable-app"
+          mkdir -p "${APP_ROOT}/backend" "${APP_ROOT}/frontend" "${APP_ROOT}/docker"
+
+          # Copy backend source while excluding VCS, caches, local secrets, and SQLite DBs
+          rsync -a \
+            --exclude='.git/' \
+            --exclude='node_modules/' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            --exclude='*.pyo' \
+            --exclude='.env' \
+            --exclude='.env.local' \
+            --exclude='*.db' \
+            --exclude='*.sqlite' \
+            --exclude='*.sqlite3' \
+            --exclude='*.log' \
+            --exclude='.pytest_cache/' \
+            --exclude='.mypy_cache/' \
+            --exclude='venv/' \
+            --exclude='.venv/' \
+            --exclude='test_result.txt' \
+            --exclude='test_summary.txt' \
+            "${BACKEND_DIR}/" "${APP_ROOT}/backend/"
+
+          # Copy production Eventlet WSGI runner & root version.json
+          cp docker/server_runner.py "${APP_ROOT}/docker/server_runner.py"
+          if [[ -f version.json ]]; then
+            cp version.json "${APP_ROOT}/version.json"
+          fi
+
+          # Copy built frontend static assets
+          rsync -a "${FRONTEND_DIR}/dist/" "${APP_ROOT}/frontend/dist/"
+
+          # Convert CRLF -> LF ONLY on text/script extensions (never touch binaries)
+          python3 - "${APP_ROOT}" <<'PY'
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          TEXT_EXTS = {".sh", ".py", ".txt", ".yml", ".yaml", ".ini", ".conf"}
+          count = 0
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
+              name = p.name
+              if p.suffix.lower() in TEXT_EXTS or name.startswith(".env"):
+                  data = p.read_bytes()
+                  if b"\r\n" in data:
+                      p.write_bytes(data.replace(b"\r\n", b"\n"))
+                      count += 1
+          print(f"Normalized CRLF -> LF in {count} text file(s).")
+          PY
+
+          NODE_ACTUAL="$(node -v)"
+          BUILD_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          APP_VERSION="unknown"
+          if [[ -f "${APP_ROOT}/version.json" ]]; then
+            APP_VERSION="$(python3 -c "import json, sys; print(json.load(open(sys.argv[1], encoding='utf-8')).get('version', 'unknown'))" "${APP_ROOT}/version.json")"
+          fi
+
+          cat > "${APP_ROOT}/APP_BUILD_INFO.txt" <<EOF
+          APP_NAME=smart_table
+          APP_VERSION=${APP_VERSION}
+          GIT_COMMIT=${GITHUB_SHA}
+          GIT_REF=${GITHUB_REF}
+          BUILD_TIME_UTC=${BUILD_UTC}
+          NODE_VERSION=${NODE_ACTUAL}
+          TARGET_PYTHON_VERSION=${PYTHON_VERSION}
+          FRONTEND_DIR=${FRONTEND_DIR}/dist
+          BACKEND_DIR=${BACKEND_DIR}
+          WSGI_START_CMD=python docker/server_runner.py   # eventlet.wsgi.server (no gunicorn)
+          MIGRATE_CMD=python -m run migrate
+          ENSURE_ADMIN_CMD=python -m run ensure-admin
+          STORAGE_NOTE=MinIO is NOT required/implemented; attachments use local UPLOAD_FOLDER.
+          EOF
+
+          # Generate SHA256SUMS.txt inside APP_ROOT
+          (
+            cd "${APP_ROOT}"
+            find . -type f ! -name 'SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt
+          )
+
+          mkdir -p out
+          tar -czf out/smarttable-app.tar.gz -C "${STAGE}" smarttable-app
+          (
+            cd out
+            sha256sum smarttable-app.tar.gz > smarttable-app.tar.gz.sha256
+          )
+          rm -rf "${STAGE}"
+
+          ls -lh out/smarttable-app.tar.gz
+          {
+            echo "### smarttable-app.tar.gz"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Version: \`${APP_VERSION}\`"
+            echo "- Node: \`${NODE_ACTUAL}\`"
+            echo "- Size: \`$(du -sh out/smarttable-app.tar.gz | awk '{print $1}')\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload smarttable-app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smarttable-app
+          path: |
+            out/smarttable-app.tar.gz
+            out/smarttable-app.tar.gz.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+  build-base-env:
+    name: Build base-env.tar.gz
+    if: ${{ inputs.include_base_env == true }}
+    runs-on: ubuntu-latest
+    env:
+      PYTHON_VERSION: ${{ inputs.python_version }}
+      INCLUDE_PG_RPMS: ${{ inputs.include_pg_rpms }}
+      PYTHON_STANDALONE_URL: ${{ inputs.python_standalone_url }}
+      REQUIREMENTS_SRC: smarttable-backend/requirements.txt
+      MANYLINUX_IMAGE: quay.io/pypa/manylinux2014_x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate inputs and prepare workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${PYTHON_STANDALONE_URL}" ]]; then
+            echo "::error::python_standalone_url is required when include_base_env=true."
+            echo "Please pick a glibc 2.17-compatible x86_64-unknown-linux-gnu install_only.tar.gz release URL from:"
+            echo "  https://github.com/astral-sh/python-build-standalone/releases"
+            exit 1
+          fi
+          case "${PYTHON_STANDALONE_URL}" in
+            https://*.tar.gz) ;;
+            *)
+              echo "::error::python_standalone_url must be an https:// URL ending in .tar.gz"
+              exit 1
+              ;;
+          esac
+          mkdir -p work/base-env/python work/base-env/wheels work/base-env/pg_rpms work/meta out
+
+      - name: Download portable Python standalone tarball (raw, untouched)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_TAR_NAME="$(basename "${PYTHON_STANDALONE_URL}")"
+          echo "Downloading ${PY_TAR_NAME} ..."
+          curl -fSL --retry 3 --retry-delay 3 -o "work/base-env/python/${PY_TAR_NAME}" "${PYTHON_STANDALONE_URL}"
+          test -s "work/base-env/python/${PY_TAR_NAME}"
+          echo "PY_TAR_NAME=${PY_TAR_NAME}" >> "${GITHUB_ENV}"
+          ls -lh "work/base-env/python/${PY_TAR_NAME}"
+
+      - name: Generate requirements-linux.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "${REQUIREMENTS_SRC}" "work/base-env/requirements-linux.txt" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          src = Path(sys.argv[1])
+          dst = Path(sys.argv[2])
+
+          WIN_ONLY = {
+              "pywin32", "pypiwin32", "pywinpty", "wmi", "winshell", "colorama",
+          }
+          out_lines = []
+          has_eventlet = False
+
+          for raw in src.read_text(encoding="utf-8").splitlines():
+              line = raw.strip()
+              if not line or line.startswith("#"):
+                  continue
+              # Strip inline comments
+              line = line.split("#", 1)[0].strip()
+              if not line:
+                  continue
+              # Skip Windows-only markers
+              if "sys_platform == 'win32'" in line or 'sys_platform == "win32"' in line:
+                  print(f"Skipping Windows marker line: {line}")
+                  continue
+
+              pkg_part = re.split(r"[<>=!~;\[]", line, maxsplit=1)[0].strip().lower()
+              if pkg_part in WIN_ONLY:
+                  print(f"Skipping Windows-only package: {line}")
+                  continue
+
+              # Rewrite psycopg2 -> psycopg2-binary, psycopg -> psycopg[binary]
+              if pkg_part == "psycopg2":
+                  line = re.sub(r"^psycopg2\b", "psycopg2-binary", line, flags=re.IGNORECASE)
+                  print(f"Rewrote psycopg2 -> {line}")
+              elif pkg_part == "psycopg":
+                  m = re.match(r"^psycopg(?:\[([^\]]+)\])?(.*)$", line, flags=re.IGNORECASE)
+                  if m:
+                      extras = [e.strip() for e in (m.group(1) or "").split(",") if e.strip()]
+                      if "binary" not in [e.lower() for e in extras]:
+                          extras.insert(0, "binary")
+                      line = f"psycopg[{','.join(extras)}]{m.group(2)}"
+                      print(f"Ensured psycopg binary extra -> {line}")
+
+              if pkg_part == "eventlet":
+                  has_eventlet = True
+              out_lines.append(line)
+
+          if not has_eventlet:
+              out_lines.append("eventlet>=0.39.1")
+              print("Added missing runtime package: eventlet>=0.39.1")
+
+          dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+          print(f"Wrote {len(out_lines)} requirement(s) to {dst}")
+          PY
+          cat work/base-env/requirements-linux.txt
+
+      - name: Pull manylinux2014 container image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "${MANYLINUX_IMAGE}"
+
+      - name: Build wheels, run offline smoke test & SO ABI audit in CentOS 7 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${PWD}/work:/work" \
+            -v "${PWD}/.github/scripts:/scripts:ro" \
+            -e "PY_TAR_NAME=${PY_TAR_NAME}" \
+            "${MANYLINUX_IMAGE}" bash -euo pipefail -c '
+              echo "=== [1/5] Extract portable Python and smoke test ==="
+              mkdir -p /tmp/py
+              tar -xzf "/work/base-env/python/${PY_TAR_NAME}" -C /tmp/py
+              PY_BIN="/tmp/py/python/bin/python3"
+              test -x "${PY_BIN}"
+              "${PY_BIN}" --version
+              "${PY_BIN}" -c "import ssl, sqlite3, ctypes, zlib, lzma, bz2, venv; print(\"ssl:\", ssl.OPENSSL_VERSION); print(\"sqlite3:\", sqlite3.sqlite_version)" \
+                | tee /work/meta/python_smoke.txt
+
+              echo "=== [2/5] Download binary wheels (prefer --only-binary=:all:) ==="
+              "${PY_BIN}" -m pip install --upgrade pip >/dev/null
+              BINARY_ONLY_OK=true
+              if "${PY_BIN}" -m pip download \
+                --only-binary=:all: \
+                --dest /work/base-env/wheels \
+                -r /work/base-env/requirements-linux.txt \
+                > /work/meta/pip_download.log 2>&1; then
+                echo "All wheels resolved via --only-binary=:all:."
+              else
+                BINARY_ONLY_OK=false
+                echo "Some packages lacked binary wheels; resolving full set and compiling missing ones in CentOS 7..."
+                cat /work/meta/pip_download.log | tail -n 30
+                "${PY_BIN}" -m pip download \
+                  --dest /tmp/raw_pkgs \
+                  -r /work/base-env/requirements-linux.txt
+                for f in /tmp/raw_pkgs/*; do
+                  base="$(basename "$f")"
+                  case "${base}" in
+                    *.whl)
+                      cp -f "$f" /work/base-env/wheels/
+                      ;;
+                    *)
+                      echo "SOURCE_BUILD: ${base}" >> /work/meta/source_built_wheels.txt
+                      "${PY_BIN}" -m pip wheel --no-deps --no-build-isolation \
+                        -w /work/base-env/wheels "$f"
+                      ;;
+                  esac
+                done
+              fi
+              if [[ "${BINARY_ONLY_OK}" == "true" ]]; then
+                echo "NONE (all wheels downloaded as prebuilt binaries)" > /work/meta/source_built_wheels.txt
+              fi
+              WHEEL_COUNT="$(find /work/base-env/wheels -maxdepth 1 -name "*.whl" | wc -l)"
+              echo "WHEEL_COUNT=${WHEEL_COUNT}" | tee /work/meta/wheel_count.txt
+
+              echo "=== [3/5] Check wheel platform tags ==="
+              BAD_TAGS="$(find /work/base-env/wheels -maxdepth 1 -name "*.whl" -printf "%f\n" | grep -E "manylinux_2_(1[8-9]|2[0-9]|3[0-9])" || true)"
+              if [[ -n "${BAD_TAGS}" ]]; then
+                echo "ERROR: Found wheels requiring glibc > 2.17:"
+                echo "${BAD_TAGS}"
+                exit 1
+              fi
+
+              echo "=== [4/5] Offline venv install & import smoke test ==="
+              "${PY_BIN}" -m venv /tmp/test_venv
+              /tmp/test_venv/bin/pip install --no-index \
+                --find-links=/work/base-env/wheels \
+                -r /work/base-env/requirements-linux.txt
+              /tmp/test_venv/bin/python -c "import importlib; mods = [\"flask\", \"flask_sqlalchemy\", \"sqlalchemy\", \"flask_migrate\", \"alembic\", \"psycopg\", \"psycopg_pool\", \"redis\", \"flask_caching\", \"flask_socketio\", \"eventlet\", \"apscheduler\", \"marshmallow\", \"jsonschema\", \"pandas\", \"openpyxl\", \"xlrd\", \"PIL\", \"dotenv\", \"cryptography\", \"bcrypt\", \"flasgger\", \"requests\", \"flask_jwt_extended\", \"flask_bcrypt\", \"flask_wtf\", \"flask_cors\"]; [importlib.import_module(m) for m in mods]; print(\"CORE_IMPORTS_OK:\", len(mods), \"modules\")"
+              /tmp/test_venv/bin/python -c "import importlib; exec(\"try:\\n wp = importlib.import_module(\x27weasyprint\x27)\\n print(\x27WEASYPRINT_IMPORT: OK\x27, wp.__version__)\\nexcept Exception as exc:\\n print(\x27WEASYPRINT_IMPORT: SKIPPED_OR_NEEDS_SYSTEM_LIBS:\x27, exc)\")"
+
+              echo "=== [5/5] ELF ABI & ldd compatibility audit ==="
+              /tmp/test_venv/bin/python /scripts/check_so_compat.py \
+                /tmp/test_venv \
+                --report /work/meta/so_compat_report.txt
+            '
+
+      - name: Fetch PostgreSQL 14.9 EL7 RPMs and inspect dependencies
+        if: ${{ inputs.include_pg_rpms == true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/fetch_pg149_rpms.py \
+            --output-dir work/base-env/pg_rpms \
+            --version 14.9
+
+          docker run --rm \
+            -v "${PWD}/work:/work" \
+            "${MANYLINUX_IMAGE}" bash -euo pipefail -c '
+              {
+                echo "=== PostgreSQL RPM Dependencies (rpm -qpR) ==="
+                for rpm_file in /work/base-env/pg_rpms/*.rpm; do
+                  echo "--- $(basename "${rpm_file}") ---"
+                  rpm -qpR "${rpm_file}" | sort -u
+                done
+              } > /work/meta/pg_rpm_deps.txt
+            '
+
+      - name: Generate BASE_ENV_INFO.txt, SHA256SUMS.txt, and pack base-env.tar.gz
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "BUILD_TIME_UTC=${BUILD_UTC}"
+            echo "GIT_COMMIT=${GITHUB_SHA}"
+            echo "TARGET_PYTHON_VERSION=${PYTHON_VERSION}"
+            echo "PYTHON_STANDALONE_FILE=${PY_TAR_NAME}"
+            echo "MANYLINUX_IMAGE=${MANYLINUX_IMAGE}"
+            echo "INCLUDE_PG_RPMS=${INCLUDE_PG_RPMS}"
+            echo ""
+            echo "=== Portable Python Smoke Test ==="
+            cat work/meta/python_smoke.txt
+            echo ""
+            echo "=== Wheel Summary ==="
+            cat work/meta/wheel_count.txt
+            echo "Source-built wheels:"
+            cat work/meta/source_built_wheels.txt
+            echo ""
+            echo "=== SO Compatibility Audit ==="
+            cat work/meta/so_compat_report.txt
+            if [[ -f work/meta/pg_rpm_deps.txt ]]; then
+              echo ""
+              cat work/meta/pg_rpm_deps.txt
+            fi
+          } > work/base-env/BASE_ENV_INFO.txt
+
+          (
+            cd work/base-env
+            find . -type f ! -name 'SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt
+          )
+
+          tar -czf out/base-env.tar.gz -C work base-env
+          (
+            cd out
+            sha256sum base-env.tar.gz > base-env.tar.gz.sha256
+          )
+          ls -lh out/base-env.tar.gz
+
+          {
+            echo "### base-env.tar.gz"
+            echo "- Python archive: \`${PY_TAR_NAME}\`"
+            echo "- Wheels: \`$(cat work/meta/wheel_count.txt)\`"
+            echo "- Source-built wheels: \`$(tr '\n' '; ' < work/meta/source_built_wheels.txt)\`"
+            echo "- PG RPMs included: \`${INCLUDE_PG_RPMS}\`"
+            echo "- Size: \`$(du -sh out/base-env.tar.gz | awk '{print $1}')\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload smarttable-base-env artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smarttable-base-env
+          path: |
+            out/base-env.tar.gz
+            out/base-env.tar.gz.sha256
+          retention-days: 14
+          if-no-files-found: error
