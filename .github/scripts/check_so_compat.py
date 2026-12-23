@@ -109,12 +109,22 @@ def extract_version_needs(so_path: Path) -> List[str]:
 
 def check_ldd(so_path: Path) -> Tuple[List[str], List[str]]:
     """Return (not_found_libs, non_base_libs)."""
+    env = os.environ.copy()
+    # auditwheel places vendored sibling libraries in *.libs/ with relative RUNPATH
+    # on the top-level extension; direct ldd on a library inside *.libs/ needs that
+    # directory on LD_LIBRARY_PATH to resolve its own sibling dependencies.
+    if so_path.parent.name.endswith(".libs"):
+        existing = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = (
+            f"{so_path.parent}:{existing}" if existing else str(so_path.parent)
+        )
     proc = subprocess.run(
         ["ldd", str(so_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         errors="replace",
+        env=env,
         check=False,
     )
     output = proc.stdout + "\n" + proc.stderr
